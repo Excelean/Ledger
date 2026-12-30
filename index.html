@@ -168,6 +168,29 @@
     padding:6px 12px;border-radius:999px;border:1px solid var(--brand);
     background:transparent;color:var(--brand);font-size:12px;font-weight:600;cursor:pointer
   }
+  /* ---------- Entry details (tap a row) ---------- */
+  .tx{cursor:pointer}
+  .tx:active{border-color:var(--brand)}
+  .tx:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+  .tx .chev{color:var(--muted);font-size:18px;line-height:1;flex-shrink:0}
+  .sheet-bg{
+    position:fixed;inset:0;background:rgba(0,0,0,.65);z-index:40;
+    display:flex;align-items:flex-end;justify-content:center
+  }
+  .sheet{
+    width:100%;max-width:560px;max-height:85vh;overflow-y:auto;background:var(--card);
+    border:1px solid var(--line);border-bottom:none;border-radius:18px 18px 0 0;
+    padding:20px 20px calc(20px + env(safe-area-inset-bottom));outline:none
+  }
+  .sheet h2{font-size:22px;font-weight:600}
+  .sheet .big{font-family:'Barlow Condensed';font-weight:700;font-size:40px;margin:2px 0 12px}
+  .sheet .big.in{color:var(--in)} .sheet .big.out{color:var(--out)}
+  .sheet .big.voided{text-decoration:line-through;opacity:.6}
+  .d-row{display:flex;gap:16px;padding:12px 0;border-top:1px solid var(--line)}
+  .d-row dt{width:96px;flex-shrink:0;color:var(--muted);font-size:14px}
+  .d-row dd{flex:1;min-width:0;font-size:15px;overflow-wrap:anywhere}
+  .d-row dd.bad{color:var(--out)}
+  #detailClose{margin-top:14px}
   #loading{text-align:center;color:var(--muted);padding:60px 0}
   .hidden{display:none!important}
 </style>
@@ -244,6 +267,16 @@
   <div id="txList"><div class="empty">No transactions yet. Record your first one above.</div></div>
 </div>
 
+<!-- ================= ENTRY DETAILS ================= -->
+<div class="sheet-bg hidden" id="detailBg">
+  <div class="sheet" id="detailSheet" role="dialog" aria-modal="true" aria-labelledby="detailTitle" tabindex="-1">
+    <h2 id="detailTitle"></h2>
+    <div class="big" id="detailAmt"></div>
+    <dl id="detailRows"></dl>
+    <button class="btn btn-ghost" id="detailClose">Close</button>
+  </div>
+</div>
+
 <div id="loading">Loading…</div>
 <div class="toast" id="toast">Saved</div>
 
@@ -282,7 +315,7 @@ const auth = getAuth(app);
 const db   = getFirestore(app);
 
 const $ = id => document.getElementById(id);
-let state = { type:null, biz:"Excelean", cat:null, filter:"all", txs:[], allTxs:[], unsub:null, unsubAll:null, monthOffset:0 };
+let state = { type:null, biz:"Excelean", cat:null, filter:"all", txs:[], allTxs:[], unsub:null, unsubAll:null, monthOffset:0, openId:null };
 
 /* ---------- Auth ---------- */
 onAuthStateChanged(auth, user => {
@@ -294,6 +327,7 @@ onAuthStateChanged(auth, user => {
   } else {
     if (state.unsub) { state.unsub(); state.unsub = null; }
     if (state.unsubAll) { state.unsubAll(); state.unsubAll = null; }
+    closeDetail();
     $("appView").classList.add("hidden");
     $("loginView").classList.remove("hidden");
   }
@@ -432,6 +466,7 @@ function render(){
   $("sumOut").textContent = fmt(tout);
   $("sumNet").textContent = (tin - tout < 0 ? "−" : "") + fmt(Math.abs(tin - tout));
 
+  refreshDetail();
   renderReport(txs);
   $("reportTitle").textContent = state.monthOffset === 0 ? "This Month" : $("monthLabel").textContent;
 
@@ -452,9 +487,17 @@ function render(){
         <div class="meta">${d.toLocaleDateString("en-GB",{day:"numeric",month:"short"})} · ${esc(t.recordedBy||"")}${t.description ? " · " + esc(t.description) : ""}${t.voided && t.voidedBy ? " · voided by " + esc(t.voidedBy) : ""}</div>
       </div>
       <div class="amt ${t.type}">${t.type==="in" ? "+" : "−"}${fmt(t.amount)}</div>
+      <div class="chev" aria-hidden="true">›</div>
       ${t.voided ? "" : '<button class="del" title="Void entry">⊘</button>'}`;
+    row.tabIndex = 0;
+    row.setAttribute("role", "button");
+    row.onclick = () => openDetail(t.id);
+    row.onkeydown = e => {
+      if (e.target === row && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); openDetail(t.id); }
+    };
     const voidBtn = row.querySelector(".del");
-    if (voidBtn) voidBtn.onclick = async () => {
+    if (voidBtn) voidBtn.onclick = async e => {
+      e.stopPropagation();   // voiding must not also open the details
       if (!confirm("Void this entry? It stays visible in the list but no longer counts in totals. This cannot be undone — if voided by mistake, re-enter the transaction.")) return;
       try {
         await updateDoc(doc(db, "transactions", t.id), {
@@ -468,6 +511,61 @@ function render(){
     box.appendChild(row);
   });
 }
+
+/* ---------- Entry details ---------- */
+const fmtWhen = ts => {
+  const d = ts?.toDate ? ts.toDate() : new Date();
+  return d.toLocaleDateString("en-GB", { weekday:"long", day:"numeric", month:"long", year:"numeric" }) +
+         ", " + d.toLocaleTimeString("en-US", { hour:"numeric", minute:"2-digit" });
+};
+
+function openDetail(id){
+  if (state.openId) return;
+  state.openId = id;
+  refreshDetail();
+  if (!state.openId) return;
+  $("detailBg").classList.remove("hidden");
+  document.body.style.overflow = "hidden";
+  $("detailSheet").scrollTop = 0;
+  $("detailSheet").focus();
+  history.pushState({ detail:true }, "");   // so the phone's back button closes the details
+}
+
+function hideDetail(){
+  state.openId = null;
+  $("detailBg").classList.add("hidden");
+  document.body.style.overflow = "";
+}
+function closeDetail(){
+  if (!state.openId) return;
+  hideDetail();
+  if (history.state?.detail) history.back();
+}
+
+// Fills the details; also runs on every live update so an open entry stays current
+function refreshDetail(){
+  if (!state.openId) return;
+  const t = state.txs.find(x => x.id === state.openId);
+  if (!t) return closeDetail();
+  $("detailTitle").textContent = t.category;
+  $("detailAmt").textContent = (t.type === "in" ? "+" : "−") + "BND " + fmt(t.amount);
+  $("detailAmt").className = "big " + t.type + (t.voided ? " voided" : "");
+  const rows = [
+    ["Type", t.type === "in" ? "Money In" : "Money Out"],
+    ["Business", t.business],
+    ["Recorded", fmtWhen(t.createdAt)],
+    ["By", t.recordedBy || "Unknown"],
+    ["Note", t.description || "No note"]
+  ];
+  if (t.voided) rows.push(["Voided", (t.voidedBy ? "By " + t.voidedBy + ", " : "") + fmtWhen(t.voidedAt), "bad"]);
+  $("detailRows").innerHTML = rows.map(([k, v, cls]) =>
+    `<div class="d-row"><dt>${k}</dt><dd class="${cls || ""}">${esc(v)}</dd></div>`).join("");
+}
+
+$("detailClose").onclick = closeDetail;
+$("detailBg").onclick = e => { if (e.target === $("detailBg")) closeDetail(); };
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeDetail(); });
+window.addEventListener("popstate", () => { if (state.openId) hideDetail(); });
 
 function esc(s){ return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c])); }
 
